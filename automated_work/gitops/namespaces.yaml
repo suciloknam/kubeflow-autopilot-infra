@@ -1,0 +1,17 @@
+# First GitOps-managed resources. If these namespaces appear after bootstrap,
+# the whole chain (Terraform -> cloud-init -> ArgoCD -> Git) works.
+# Add Layer 2 ArgoCD Applications (MinIO, Postgres, MLflow...) in this folder.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mlops
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: data
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
