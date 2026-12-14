@@ -1,0 +1,108 @@
+#!/bin/bash
+# Full unattended bootstrap: tools -> Minikube -> ArgoCD -> repo -> root app.
+# Progress: /var/log/kf-bootstrap.log   Done marker: /var/log/kf-bootstrap.done
+set -euxo pipefail
+exec > /var/log/kf-bootstrap.log 2>&1
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y ca-certificates curl gnupg unzip jq git conntrack
+
+# ---------- 1. Tools ----------
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" \
+  > /etc/apt/sources.list.d/docker.list
+apt-get update -y
+apt-get install -y docker-ce docker-ce-cli containerd.io
+usermod -aG docker ubuntu
+
+# Rotate container logs so they can't fill the shared disk
+cat >/etc/docker/daemon.json <<'EOF'
+{ "log-driver": "json-file", "log-opts": { "max-size": "50m", "max-file": "3" } }
+EOF
+systemctl restart docker
+
+KVER=$(curl -fsSL https://dl.k8s.io/release/stable.txt)
+curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/$${KVER}/bin/linux/amd64/kubectl"
+chmod +x /usr/local/bin/kubectl
+
+curl -fsSLo /usr/local/bin/minikube https://storage.googleapis.com/minikube/releases/latest/minikube-linux-amd64
+chmod +x /usr/local/bin/minikube
+
+curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+curl -fsSLo /usr/local/bin/argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+chmod +x /usr/local/bin/argocd
+
+curl -fsSLo /tmp/awscli.zip https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+unzip -q /tmp/awscli.zip -d /tmp && /tmp/aws/install
+
+cat >/etc/sysctl.d/99-minikube.conf <<'EOF'
+fs.inotify.max_user_watches=524288
+fs.inotify.max_user_instances=1024
+vm.max_map_count=262144
+EOF
+sysctl --system
+
+echo "AWS_REGION=${region}" >> /etc/environment
+
+# ---------- 2. Minikube (must run as non-root user with docker driver) ----------
+runuser -l ubuntu -c "minikube start --driver=docker --cpus=${minikube_cpus} --memory=${minikube_memory}"
+runuser -l ubuntu -c "minikube addons enable metrics-server"
+runuser -l ubuntu -c "minikube addons enable ingress"
+runuser -l ubuntu -c "kubectl wait --for=condition=Ready node --all --timeout=300s"
+
+# ---------- 3. ArgoCD ----------
+runuser -l ubuntu -c "kubectl create namespace argocd"
+runuser -l ubuntu -c "kubectl apply -n argocd --server-side --force-conflicts -f https://raw.githubusercontent.com/argoproj/argo-cd/${argocd_version}/manifests/install.yaml"
+runuser -l ubuntu -c "kubectl -n argocd rollout status deploy/argocd-server --timeout=600s"
+runuser -l ubuntu -c "kubectl -n argocd rollout status deploy/argocd-repo-server --timeout=600s"
+
+# ---------- 4. Connect Git repo (read-only deploy key from SSM Parameter Store) ----------
+%{ if gitops_repo_url != "" ~}
+KEY=$(aws ssm get-parameter --region ${region} --name "${deploy_key_param}" \
+        --with-decryption --query Parameter.Value --output text)
+
+runuser -l ubuntu -c "kubectl apply -f -" <<EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gitops-repo
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: repository
+stringData:
+  type: git
+  url: ${gitops_repo_url}
+  sshPrivateKey: |
+$(echo "$KEY" | sed 's/^/    /')
+EOF
+unset KEY
+
+# ---------- 5. Root "app of apps": from here on, Git drives the cluster ----------
+runuser -l ubuntu -c "kubectl apply -f -" <<'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: ${gitops_repo_url}
+    targetRevision: main
+    path: gitops/apps
+    directory:
+      recurse: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+EOF
+%{ endif ~}
+
+echo "BOOTSTRAP DONE $(date -Is)" > /var/log/kf-bootstrap.done
